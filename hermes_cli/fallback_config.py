@@ -117,6 +117,54 @@ def pre_agent_fallback_notice(
 
 
 
+def _custom_provider_name(provider: str) -> str:
+    prefix = "custom:"
+    if not provider.lower().startswith(prefix):
+        return ""
+    return provider[len(prefix):].strip()
+
+
+def _custom_provider_model_map(config: dict[str, Any]) -> dict[str, str]:
+    """Return custom provider default models keyed by name/provider key."""
+
+    try:
+        from hermes_cli.config import get_compatible_custom_providers
+
+        custom_providers = get_compatible_custom_providers(config)
+    except Exception:
+        custom_providers = config.get("custom_providers")
+
+    if not isinstance(custom_providers, list):
+        return {}
+
+    models: dict[str, str] = {}
+    for entry in custom_providers:
+        if not isinstance(entry, dict):
+            continue
+        model = str(entry.get("model") or entry.get("default_model") or "").strip()
+        if not model:
+            continue
+        for key in (entry.get("name"), entry.get("provider_key")):
+            key_str = str(key or "").strip().lower()
+            if key_str:
+                models.setdefault(key_str, model)
+    return models
+
+
+def _resolve_fallback_model(
+    provider: str,
+    raw_model: Any,
+    custom_models: dict[str, str],
+) -> str:
+    model = str(raw_model or "").strip()
+    custom_name = _custom_provider_name(provider)
+    if custom_name and (not model or model.lower() == "auto"):
+        return custom_models.get(custom_name.lower(), "")
+    if model.lower() == "auto":
+        return ""
+    return model
+
+
 def _is_blank(entry: Any) -> bool:
     return entry is None or entry == {} or (isinstance(entry, str) and not entry.strip())
 
@@ -131,13 +179,16 @@ def _fallback_candidates(key: str, raw: Any) -> list[tuple[str, Any]]:
     return [(f"{key}[{index}]", entry) for index, entry in enumerate(raw) if not _is_blank(entry)]
 
 
-def _dropped_description(where: str, entry: Any) -> str | None:
+def _dropped_description(where: str, entry: Any, custom_models: dict[str, str]) -> str | None:
     """Why the entry at ``where`` is dropped, or ``None`` when it is usable. Names the location,
     the rejected field and the reason, never the entry's values: a dropped entry can still carry
     an inline credential in any shape (an unquoted numeric ``api_key`` included)."""
     if not isinstance(entry, dict):
         kind = "a string" if isinstance(entry, str) else f"a {type(entry).__name__}"
         return f"{where}: {kind}, not a {{provider, model}} mapping"
+    entry = {**entry, "model": _resolve_fallback_model(
+        str(entry.get("provider") or "").strip(), entry.get("model"), custom_models
+    )}
     missing = [
         key for key in ("provider", "model") if not str(entry.get(key) or "").strip()
     ]
@@ -151,11 +202,12 @@ def describe_dropped_fallback_entries(config: dict[str, Any] | None) -> list[str
     location and reason (no entry values). Empty when nothing is declared or everything declared
     is usable. Used by the CLI to distinguish 'nothing declared' from 'declared but 0 usable'."""
     config = config or {}
+    custom_models = _custom_provider_model_map(config)
     return [
         description
         for key in ("fallback_providers", "fallback_model")
         for where, entry in _fallback_candidates(key, config.get(key))
-        if (description := _dropped_description(where, entry)) is not None
+        if (description := _dropped_description(where, entry, custom_models)) is not None
     ]
 
 
@@ -178,15 +230,15 @@ def _warn_dropped_once(dropped: list[str]) -> None:
     )
 
 
-def _iter_fallback_entries(key: str, raw: Any) -> list[dict[str, Any]]:
+def _iter_fallback_entries(key: str, raw: Any, custom_models: dict[str, str]) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     dropped: list[str] = []
     for where, entry in _fallback_candidates(key, raw):
-        if (description := _dropped_description(where, entry)) is not None:
+        if (description := _dropped_description(where, entry, custom_models)) is not None:
             dropped.append(description)
             continue
         provider = str(entry.get("provider") or "").strip()
-        model = str(entry.get("model") or "").strip()
+        model = _resolve_fallback_model(provider, entry.get("model"), custom_models)
         normalized = {**entry, "provider": provider, "model": model}
         base_url = _normalized_base_url(entry.get("base_url"))
         if base_url:
@@ -214,10 +266,11 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     copies.
     """
     config = config or {}
+    custom_models = _custom_provider_model_map(config)
     chain: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for key in ("fallback_providers", "fallback_model"):
-        for entry in _iter_fallback_entries(key, config.get(key)):
+        for entry in _iter_fallback_entries(key, config.get(key), custom_models):
             identity = _entry_identity(entry)
             if identity not in seen:
                 seen.add(identity)
