@@ -1065,10 +1065,24 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
     _validate_voice(config, issues)
     _validate_timezone(config, issues)
     cp = config.get("custom_providers")
-    fb = config.get("fallback_model")
-    for value, validator in ((cp, _validate_custom_providers), (fb, _validate_fallback_model)):
-        if value is not None:
-            validator(value, issues)
+    if cp is not None:
+        _validate_custom_providers(cp, issues)
+    from hermes_cli.fallback_config import _custom_provider_model_map, _resolve_fallback_model
+
+    custom_models = _custom_provider_model_map(config)
+    for key in ("fallback_model", "fallback_providers"):
+        fallback = config.get(key)
+        if fallback is None:
+            continue
+        entries = fallback if isinstance(fallback, list) else [fallback]
+        resolved = [
+            {**entry, "model": _resolve_fallback_model(
+                str(entry.get("provider") or "").strip(), entry.get("model"), custom_models
+            )}
+            if isinstance(entry, dict) else entry
+            for entry in entries
+        ]
+        _validate_fallback_model(resolved if isinstance(fallback, list) else resolved[0], issues)
 
     if isinstance(cp, dict) and "fallback_model" not in config and "fallback_model" in (cp or {}):
         _issue(issues, "error", "fallback_model appears inside custom_providers instead of at root level",
