@@ -1588,6 +1588,31 @@ def _run_phase(fn, agent, state: _LoopState, **extra):
     return verdict
 
 
+def _predictive_provider_fallback(agent) -> bool:
+    """Use provider telemetry to avoid a request likely to hit a known limit."""
+    if getattr(agent, "_fallback_activated", False):
+        return False
+    try:
+        from agent.provider_rate_guard import provider_rate_limit_remaining
+        from agent.rate_limit_tracker import should_predictively_skip
+
+        remaining = provider_rate_limit_remaining(agent.provider)
+        if remaining is None or remaining <= 0:
+            state = agent.get_rate_limit_state()
+            if state is None or state.provider != agent.provider:
+                return False
+            decision = should_predictively_skip(state)
+            if not decision.should_skip:
+                return False
+            remaining = decision.reset_seconds
+        message = f"Predictive rate-limit: {agent.provider} exhausted — resets in {int(remaining)}s."
+        agent._buffer_vprint(f"⏳ {message} Trying fallback...")
+        agent._buffer_status(f"⏳ {message}")
+        return bool(agent._try_activate_fallback())
+    except Exception:
+        return False  # Telemetry should never prevent a provider call.
+
+
 def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
     """One API call with its retry/recovery loop (guard → build → call → check, error handlers).
 
@@ -1598,6 +1623,13 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
         if _ng.action == "return":
             return _ng.result
         if _ng.action == "break":
+            return None
+        if _predictive_provider_fallback(agent):
+            s.active_system_prompt = _arm_fallback_restart(
+                agent, s.api_messages, s.active_system_prompt, s._retry
+            )
+            s.retry_count = 0
+            s.compression_attempts = 0
             return None
         try:
             _run_phase(build_api_request, agent, s)

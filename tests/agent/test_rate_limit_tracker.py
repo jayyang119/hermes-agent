@@ -5,6 +5,17 @@ import pytest
 from agent.rate_limit_tracker import (
     RateLimitBucket,
     parse_rate_limit_headers,
+    format_rate_limit_display,
+    format_rate_limit_compact,
+    PredictiveSkipDecision,
+    should_predictively_skip,
+    PREDICTIVE_RATE_LIMIT_MAX_AGE_SECONDS,
+    PREDICTIVE_RATE_LIMIT_MIN_RESET_SECONDS,
+    PREDICTIVE_RATE_LIMIT_REQUEST_FLOOR,
+    PREDICTIVE_RATE_LIMIT_TOKEN_FLOOR,
+    _fmt_count,
+    _fmt_seconds,
+    _bar,
 )
 
 # ── Sample headers from Nous inference API ──────────────────────────────
@@ -60,3 +71,231 @@ class TestBucket:
         b = RateLimitBucket(limit=800, remaining=795, reset_seconds=60.0, captured_at=now - 10)
         # ~50 seconds should remain
         assert 49 <= b.remaining_seconds_now <= 51
+
+    def test_remaining_seconds_expired(self):
+        b = RateLimitBucket(limit=800, remaining=795, reset_seconds=30.0, captured_at=time.time() - 60)
+        assert b.remaining_seconds_now == 0.0
+
+
+class TestFormatting:
+    def test_fmt_count_millions(self):
+        assert _fmt_count(8000000) == "8.0M"
+        assert _fmt_count(336000000) == "336.0M"
+
+    def test_fmt_count_thousands(self):
+        assert _fmt_count(33600) == "33.6K"
+        assert _fmt_count(1500) == "1.5K"
+
+    def test_fmt_count_small(self):
+        assert _fmt_count(800) == "800"
+        assert _fmt_count(0) == "0"
+
+    def test_fmt_seconds_short(self):
+        assert _fmt_seconds(45) == "45s"
+        assert _fmt_seconds(0) == "0s"
+
+    def test_fmt_seconds_minutes(self):
+        assert _fmt_seconds(125) == "2m 5s"
+        assert _fmt_seconds(120) == "2m"
+
+    def test_fmt_seconds_hours(self):
+        assert _fmt_seconds(3660) == "1h 1m"
+        assert _fmt_seconds(3600) == "1h"
+
+    def test_bar(self):
+        bar = _bar(50.0, width=10)
+        assert bar == "[█████░░░░░]"
+        assert _bar(0.0, width=10) == "[░░░░░░░░░░]"
+        assert _bar(100.0, width=10) == "[██████████]"
+
+    def test_format_display_no_data(self):
+        state = RateLimitState()
+        result = format_rate_limit_display(state)
+        assert "No rate limit data" in result
+
+    def test_format_display_with_data(self):
+        state = parse_rate_limit_headers(NOUS_HEADERS, provider="nous")
+        result = format_rate_limit_display(state)
+        assert "Nous" in result
+        assert "Requests/min" in result
+        assert "Requests/hr" in result
+        assert "Tokens/min" in result
+        assert "Tokens/hr" in result
+        assert "resets in" in result
+
+    def test_format_display_warning_on_high_usage(self):
+        headers = {
+            **NOUS_HEADERS,
+            "x-ratelimit-remaining-requests": "50",  # 750/800 used = 93.75%
+        }
+        state = parse_rate_limit_headers(headers)
+        result = format_rate_limit_display(state)
+        assert "⚠" in result
+
+    def test_format_compact(self):
+        state = parse_rate_limit_headers(NOUS_HEADERS, provider="nous")
+        result = format_rate_limit_compact(state)
+        assert "RPM:" in result
+        assert "RPH:" in result
+        assert "TPM:" in result
+        assert "TPH:" in result
+        assert "resets" in result
+
+    def test_format_compact_no_data(self):
+        state = RateLimitState()
+        result = format_rate_limit_compact(state)
+        assert "No rate limit data" in result
+
+
+class TestAgentIntegration:
+    """Test that AIAgent captures rate limit state correctly."""
+
+    def test_capture_rate_limits_from_headers(self):
+        """Simulate the header capture path without a real API call."""
+        # Use a mock httpx-like response
+        class MockResponse:
+            headers = NOUS_HEADERS
+
+        # Import AIAgent minimally
+
+        # Test the parsing directly
+        state = parse_rate_limit_headers(MockResponse.headers, provider="nous")
+        assert state is not None
+        assert state.requests_min.limit == 800
+        assert state.tokens_hour.limit == 336000000
+
+    def test_capture_rate_limits_none_response(self):
+        """_capture_rate_limits should handle None gracefully."""
+        from agent.rate_limit_tracker import parse_rate_limit_headers
+        # None should not crash
+        result = parse_rate_limit_headers({})
+        assert result is None
+
+
+class TestPredictiveSkip:
+    """Tests for should_predictively_skip()."""
+
+    def _make_state(self, **bucket_overrides) -> RateLimitState:
+        """Build a RateLimitState with sensible defaults; override buckets via kwargs."""
+        now = time.time()
+        defaults = dict(
+            requests_min=RateLimitBucket(limit=800, remaining=795, reset_seconds=45.0, captured_at=now),
+            requests_hour=RateLimitBucket(limit=33600, remaining=33590, reset_seconds=3500.0, captured_at=now),
+            tokens_min=RateLimitBucket(limit=8000000, remaining=7999500, reset_seconds=42.0, captured_at=now),
+            tokens_hour=RateLimitBucket(limit=336000000, remaining=335999000, reset_seconds=3490.0, captured_at=now),
+            captured_at=now,
+            provider="test",
+        )
+        defaults.update(bucket_overrides)
+        return RateLimitState(**defaults)
+
+    # 1. No state at all
+    def test_no_state(self):
+        result = should_predictively_skip(None)
+        assert result.should_skip is False
+        assert result.reason == ""
+        assert result.bucket_label == ""
+
+    # 2. State exists but has_data is False
+    def test_no_data(self):
+        state = RateLimitState()  # captured_at=0 => has_data=False
+        result = should_predictively_skip(state)
+        assert result.should_skip is False
+
+    # 3. Stale data (age > max_age_seconds)
+    def test_stale_data(self):
+        now = time.time()
+        state = self._make_state(captured_at=now - 200)
+        result = should_predictively_skip(state)
+        assert result.should_skip is False
+
+    # 4. requests_min exhausted
+    def test_requests_min_exhausted(self):
+        now = time.time()
+        state = self._make_state(
+            requests_min=RateLimitBucket(limit=800, remaining=0, reset_seconds=30.0, captured_at=now),
+        )
+        result = should_predictively_skip(state)
+        assert result.should_skip is True
+        assert result.bucket_label == "requests/min"
+        assert result.reset_seconds > 0
+
+    # 5. requests_min at floor (remaining == request_floor)
+    def test_requests_min_at_floor(self):
+        now = time.time()
+        state = self._make_state(
+            requests_min=RateLimitBucket(limit=800, remaining=1, reset_seconds=10.0, captured_at=now),
+        )
+        result = should_predictively_skip(state)
+        assert result.should_skip is True
+        assert result.bucket_label == "requests/min"
+
+    # 6. tokens_min exhausted
+    def test_tokens_min_exhausted(self):
+        now = time.time()
+        state = self._make_state(
+            requests_min=RateLimitBucket(limit=800, remaining=795, reset_seconds=45.0, captured_at=now),
+            tokens_min=RateLimitBucket(limit=8000000, remaining=0, reset_seconds=20.0, captured_at=now),
+        )
+        result = should_predictively_skip(state)
+        assert result.should_skip is True
+        assert result.bucket_label == "tokens/min"
+
+    # 7. tokens_min below floor
+    def test_tokens_min_below_floor(self):
+        now = time.time()
+        state = self._make_state(
+            requests_min=RateLimitBucket(limit=800, remaining=795, reset_seconds=45.0, captured_at=now),
+            tokens_min=RateLimitBucket(limit=8000000, remaining=100, reset_seconds=15.0, captured_at=now),
+        )
+        result = should_predictively_skip(state)
+        assert result.should_skip is True
+        assert result.bucket_label == "tokens/min"
+
+    # 8. requests_hour exhausted
+    def test_requests_hour_exhausted(self):
+        now = time.time()
+        state = self._make_state(
+            requests_min=RateLimitBucket(limit=800, remaining=795, reset_seconds=45.0, captured_at=now),
+            requests_hour=RateLimitBucket(limit=33600, remaining=0, reset_seconds=300.0, captured_at=now),
+        )
+        result = should_predictively_skip(state)
+        assert result.should_skip is True
+        assert result.bucket_label == "requests/hour"
+
+    # 9. Priority: requests_min takes precedence over tokens_min
+    def test_priority_order(self):
+        now = time.time()
+        state = self._make_state(
+            requests_min=RateLimitBucket(limit=800, remaining=0, reset_seconds=30.0, captured_at=now),
+            tokens_min=RateLimitBucket(limit=8000000, remaining=0, reset_seconds=20.0, captured_at=now),
+        )
+        result = should_predictively_skip(state)
+        assert result.should_skip is True
+        assert result.bucket_label == "requests/min"
+
+    # 10. Reset too short — remaining=0 but remaining_seconds_now < min_reset_seconds
+    def test_reset_too_short(self):
+        now = time.time()
+        # reset_seconds=0.5, just captured => remaining_seconds_now ≈ 0.5 < 2.0
+        state = self._make_state(
+            requests_min=RateLimitBucket(limit=800, remaining=0, reset_seconds=0.5, captured_at=now),
+        )
+        result = should_predictively_skip(state)
+        assert result.should_skip is False
+
+    # 11. All buckets have plenty of headroom
+    def test_all_buckets_ok(self):
+        state = self._make_state()
+        result = should_predictively_skip(state)
+        assert result.should_skip is False
+
+    # 12. Custom floors: request_floor=5, remaining=3 => should skip
+    def test_custom_floors(self):
+        now = time.time()
+        state = self._make_state(
+            requests_min=RateLimitBucket(limit=800, remaining=3, reset_seconds=10.0, captured_at=now),
+        )
+        result = should_predictively_skip(state, request_floor=5)
+        assert result.should_skip is True
+        assert result.bucket_label == "requests/min"

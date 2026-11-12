@@ -45,6 +45,13 @@ class RateLimitCreditsMixin:
             state = parse_rate_limit_headers(headers, provider=self.provider)
             if state is not None:
                 self._rate_limit_state = state
+                from agent.provider_rate_guard import clear_provider_rate_limit, record_provider_rate_limit
+                from agent.rate_limit_tracker import should_predictively_skip
+
+                if should_predictively_skip(state).should_skip:
+                    record_provider_rate_limit(self.provider, state)
+                else:
+                    clear_provider_rate_limit(self.provider)
         except Exception:
             pass  # Never let header parsing break the agent loop
 
