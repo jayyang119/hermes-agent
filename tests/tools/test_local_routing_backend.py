@@ -19,7 +19,7 @@ def test_provider_only_route_uses_its_own_credentials_and_model():
         "reasoning_effort": "low",
     }
     assert provider.route_task({"route_provider": "new"}, baseline) == {
-        "provider": "new", "reasoning_effort": "low",
+        "provider": "new", "reasoning_effort": "low", "fallback_providers": [],
     }
 
 
