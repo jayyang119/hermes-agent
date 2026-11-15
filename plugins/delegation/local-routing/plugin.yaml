@@ -1,0 +1,4 @@
+name: local-routing
+version: 1.0.0
+description: "Per-task model, provider, and reasoning overrides for local delegation."
+kind: backend
