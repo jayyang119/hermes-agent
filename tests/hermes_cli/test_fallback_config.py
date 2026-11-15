@@ -67,6 +67,9 @@ class TestEffectiveRuntimeProvider:
         assert effective_runtime_provider(None, None) == ""
 
 
+from hermes_cli.fallback_config import get_fallback_chain
+
+
 def test_custom_provider_auto_model_resolves_from_custom_providers():
     chain = get_fallback_chain({
         "custom_providers": [
