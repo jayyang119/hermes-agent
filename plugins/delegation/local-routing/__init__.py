@@ -33,6 +33,7 @@ class LocalRoutingProvider(DelegationProvider):
             for key in ("base_url", "api_key", "api_mode", "request_overrides", "fallback_providers", "model"):
                 route.pop(key, None)
             route["provider"] = provider
+            route["fallback_providers"] = []
         if model:
             route["model"] = model
         if effort:
