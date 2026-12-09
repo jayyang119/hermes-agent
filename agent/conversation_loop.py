@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
+from agent import turn_provider_fallback
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.codex_responses_adapter import _summarize_user_message_for_log, extract_developer_prompt
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
@@ -1240,26 +1241,6 @@ def _provider_overflow_exhausted_result(
     )
 
 
-def _rewrite_system_content_blocks(system_message: dict, effective: str) -> bool:
-    """Rewrite a cache-decorated system message in place, keeping its blocks (a bare string
-    over the ``[static prefix, volatile tail]`` list would drop both cache_control
-    breakpoints). Returns False when the shape cannot be safely patched."""
-    content = system_message.get("content")
-    if not isinstance(content, list) or not content or not all(
-        isinstance(part, dict) and part.get("type") == "text" for part in content
-    ):
-        return False
-    if len(content) == 1:
-        content[0]["text"] = effective
-        return True
-    if len(content) in (2, 3):  # [static, volatile] or [static, session rest, ephemeral tail]
-        head = "".join(part.get("text") or "" for part in content[:-1])
-        if all(part.get("text") for part in content[:-1]) and effective.startswith(head) and effective[len(head):]:
-            content[-1]["text"] = effective[len(head):]
-            return True
-    return False
-
-
 def _sync_failover_system_message(agent, api_messages, active_system_prompt):
     """Refresh the in-flight system message after a provider failover: ``api_messages`` were
     built pre-failover and are reused each retry. Returns the new ``active_system_prompt``."""
@@ -1268,7 +1249,7 @@ def _sync_failover_system_message(agent, api_messages, active_system_prompt):
         return active_system_prompt
     if api_messages and api_messages[0].get("role") == "system":
         effective = (sp + "\n\n" + agent.ephemeral_system_prompt).strip() if agent.ephemeral_system_prompt else sp
-        if not _rewrite_system_content_blocks(api_messages[0], effective):
+        if not turn_provider_fallback.rewrite_system_content_blocks(api_messages[0], effective):
             api_messages[0]["content"] = effective
     return sp
 
@@ -1588,31 +1569,6 @@ def _run_phase(fn, agent, state: _LoopState, **extra):
     return verdict
 
 
-def _predictive_provider_fallback(agent) -> bool:
-    """Use provider telemetry to avoid a request likely to hit a known limit."""
-    if getattr(agent, "_fallback_activated", False):
-        return False
-    try:
-        from agent.provider_rate_guard import provider_rate_limit_remaining
-        from agent.rate_limit_tracker import should_predictively_skip
-
-        remaining = provider_rate_limit_remaining(agent.provider)
-        if remaining is None or remaining <= 0:
-            state = agent.get_rate_limit_state()
-            if state is None or state.provider != agent.provider:
-                return False
-            decision = should_predictively_skip(state)
-            if not decision.should_skip:
-                return False
-            remaining = decision.reset_seconds
-        message = f"Predictive rate-limit: {agent.provider} exhausted — resets in {int(remaining)}s."
-        agent._buffer_vprint(f"⏳ {message} Trying fallback...")
-        agent._buffer_status(f"⏳ {message}")
-        return bool(agent._try_activate_fallback())
-    except Exception:
-        return False  # Telemetry should never prevent a provider call.
-
-
 def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
     """One API call with its retry/recovery loop (guard → build → call → check, error handlers).
 
@@ -1624,7 +1580,7 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
             return _ng.result
         if _ng.action == "break":
             return None
-        if _predictive_provider_fallback(agent):
+        if turn_provider_fallback.predictive_provider_fallback(agent):
             s.active_system_prompt = _arm_fallback_restart(
                 agent, s.api_messages, s.active_system_prompt, s._retry
             )

@@ -65,10 +65,10 @@ def test_strip_keeps_a_three_part_system_message_the_planner_did_not_split():
 
 
 def test_three_part_failover_rewrite_keeps_the_unchanged_parts():
-    from agent.conversation_loop import _rewrite_system_content_blocks
+    from agent.turn_provider_fallback import rewrite_system_content_blocks
 
     parts = [{"type": "text", "text": x, "cache_control": {"type": "ephemeral"}} for x in ["core", "skills", "old tail"]]
-    assert _rewrite_system_content_blocks({"role": "system", "content": parts}, "coreskillsnew tail")
+    assert rewrite_system_content_blocks({"role": "system", "content": parts}, "coreskillsnew tail")
     assert [p["text"] for p in parts] == ["core", "skills", "new tail"]
     assert all("cache_control" in p for p in parts)
 

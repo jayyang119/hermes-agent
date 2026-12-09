@@ -193,3 +193,30 @@ class TestQuotedContainerValues:
             "plugins": {"enabled": ["a"]},
         })
         assert not [i for i in issues if "quoted string" in i.message]
+
+
+@pytest.mark.parametrize("key", ["fallback_model", "fallback_providers"])
+@pytest.mark.parametrize("as_list", [False, True])
+@pytest.mark.parametrize("model", [None, "auto", "explicit-model"])
+def test_loaded_custom_fallback_validation_matches_runtime_without_mutation(tmp_path, monkeypatch, key, as_list, model):
+    from copy import deepcopy
+
+    from hermes_cli.config import atomic_config_write
+    from hermes_cli.config_effective import load_user_config_effective
+    from hermes_cli.fallback_config import get_fallback_chain
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    entry = {"provider": "custom:example"}
+    if model is not None:
+        entry["model"] = model
+    config = {
+        "providers": {"example": {"base_url": "https://example.invalid/v1", "model": "default-model"}},
+        key: [entry] if as_list else entry,
+    }
+    atomic_config_write(tmp_path / "config.yaml", config)
+    loaded = load_user_config_effective()
+    before = deepcopy(loaded)
+    assert validate_config_structure(loaded) == []
+    assert get_fallback_chain(loaded) == [{"provider": "custom:example", "model": (
+        "explicit-model" if model == "explicit-model" else "default-model")}]
+    assert loaded == before

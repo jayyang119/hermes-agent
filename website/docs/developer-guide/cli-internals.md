@@ -240,3 +240,11 @@ operations are HOME-anchored (`_get_profiles_root()` returns
 `hermes -p coder profile list` sees all agents regardless of which one is active — intentional.
 Agent-safe coding rules are in the root `AGENTS.md`; multiplex secret-scope rules in
 `gateway/AGENTS.md`.
+
+## Config validation
+
+`hermes_cli/config.py::validate_config_structure` orchestrates structure checks.
+`hermes_cli/config_value_checks.py` owns provider-entry and fallback validation alongside voice,
+timezone and quoted-container checks. Fallback defaults use the same helpers in
+`hermes_cli/fallback_config.py` as runtime resolution; its custom-provider view comes directly
+from `hermes_cli/config_providers.py`. Validation resolves copies and leaves user config unchanged.

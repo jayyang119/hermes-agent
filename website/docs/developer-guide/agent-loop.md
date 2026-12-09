@@ -195,6 +195,11 @@ When the primary model fails (429 rate limit, 5xx server error, 401/403 auth err
 4. On 401/403, attempt credential refresh before failing over
 5. A Codex Responses turn that stalls on reasoning-only output (three consecutive continuations with no visible text or tool call) also fails over to the next fallback with reason `incomplete_response`; if the stall consumed the iteration budget, the fallback gets exactly one bounded grace call
 
+`agent/turn_provider_fallback.py` owns predictive rate-limit failover and the cache-preserving
+system-content rewrite used after a provider switch. The retry loop stays in
+`agent/conversation_loop.py`; unreadable or malformed telemetry permits the normal call, while
+fallback activation errors remain visible to the turn error handlers.
+
 The fallback system also covers auxiliary tasks independently — vision, compression, and title generation each have their own fallback chain configurable via the `auxiliary.*` config section.
 
 ## Compression and Persistence

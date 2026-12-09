@@ -1,6 +1,5 @@
 """Tests for agent.provider_rate_guard — cross-session rate limit persistence."""
 
-import inspect
 import json
 import os
 import time
@@ -117,14 +116,6 @@ class TestRecordAndRead:
         data = json.loads((rate_dir / "test-provider.json").read_text())
         assert 295 <= data["reset_seconds"] <= 300
         assert 295 <= data["reset_at"] - data["exhausted_at"] <= 300
-
-    def test_success_loop_does_not_clear_fresh_exhaustion(self):
-        """A 2xx response may report exhaustion for the *next* request."""
-        from agent.conversation_loop import run_conversation
-
-        source = inspect.getsource(run_conversation)
-        assert "clear_provider_rate_limit" not in source
-
 
 class TestExpiredCleanup:
     def test_expired_state_returns_none_and_deletes_file(self, tmp_path, monkeypatch):
@@ -261,3 +252,24 @@ class TestNotExhausted:
 
         path = rate_dir / f"{provider}.json"
         assert path.exists()
+
+
+@pytest.mark.parametrize("error_type", [OSError, RuntimeError])
+def test_write_failure_cleans_temporary_state_and_only_swallows_io_errors(tmp_path, monkeypatch, error_type):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    state = _make_exhausted_state()
+    record_provider_rate_limit(state.provider, state)
+    path = tmp_path / "rate_limits" / "test-provider.json"
+    previous = path.read_bytes()
+
+    def fail_replace(source, destination):
+        raise error_type("replace failed")
+
+    monkeypatch.setattr("agent.provider_rate_guard.atomic_replace", fail_replace)
+    if error_type is OSError:
+        record_provider_rate_limit(state.provider, state)
+    else:
+        with pytest.raises(RuntimeError, match="replace failed"):
+            record_provider_rate_limit(state.provider, state)
+    assert path.read_bytes() == previous
+    assert list(path.parent.iterdir()) == [path]

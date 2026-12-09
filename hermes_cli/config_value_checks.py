@@ -1,9 +1,10 @@
-"""Value checks for single config sections (voice, timezone, quoted containers), run by
+"""Value checks for single config sections (providers, voice, timezone, quoted containers), run by
 ``hermes_cli.config.validate_config_structure`` for doctor and the startup warnings."""
 
 from typing import Any
 
 from hermes_cli.config_issues import ConfigIssue, _issue
+from hermes_cli.fallback_config import _custom_provider_model_map, _resolve_fallback_model
 
 
 def _validate_voice(config: dict[str, Any], issues: list[ConfigIssue]) -> None:
@@ -103,3 +104,100 @@ def _validate_quoted_containers(config: dict[str, Any], issues: list[ConfigIssue
                    "and every reader ignores the string",
                    f"Run: hermes config set {key} {shlex.quote(value)}  (stores a real {kind}), "
                    "or remove the quotes in config.yaml")
+
+
+# Fields that look like they should be inside custom_providers, not at root
+_CUSTOM_PROVIDER_LIKE_FIELDS = {"base_url", "api_key", "rate_limit_delay", "api_mode"}
+
+
+def _require_fields(
+    issues: list[ConfigIssue], entry: dict[str, Any], label: str,
+    fields: tuple[tuple[str, str], ...], suffix: str = "") -> None:
+    """Append a warning for every falsy ``field`` of *entry* (message: ``<label> is missing '<f>' field``)."""
+    for field, hint in fields:
+        if not entry.get(field):
+            _issue(issues, "warning", f"{label} is missing '{field}' field{suffix}", hint)
+
+
+_CP_REQUIRED_FIELDS = (
+    ("name", "Add a name, e.g.: name: my-provider"),
+    ("base_url", "Add the API endpoint URL, e.g.: base_url: https://api.example.com/v1"))
+_FB_REQUIRED_FIELDS = (
+    ("provider", "Add: provider: openrouter (or another provider)"),
+    ("model", "Add: model: <model-name>"))
+_FB_SINGLE_REQUIRED_FIELDS = (
+    ("provider", "Add: provider: openrouter (or another provider)"),
+    ("model", "Add: model: anthropic/claude-sonnet-4 (or another model)"))
+
+
+def _validate_entry_list(
+    entries: list, label: str, issues: list[ConfigIssue], fields, *, non_dict: tuple[str, str, str],
+) -> None:
+    """Validate each list entry: ``non_dict`` = (severity, message-with-{i}-and-{type}, hint) for
+    non-dict items; dict items get ``_require_fields`` with *fields*."""
+    severity, message, hint = non_dict
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            _issue(issues, severity, message.format(i=i, type=type(entry).__name__), hint)
+        else:
+            _require_fields(issues, entry, f"{label}[{i}]", fields)
+
+
+_CP_LIST_HINT = "Change to:\n  custom_providers:\n    - name: my-provider\n      base_url: https://...\n      api_key: ..."
+
+
+def _validate_custom_providers(cp: Any, issues: list[ConfigIssue]) -> None:
+    """custom_providers must be a list of dicts — a dict or a scalar is silently dropped by the runtime."""
+    if isinstance(cp, dict):
+        _issue(issues, "error",
+               "custom_providers is a dict — it must be a YAML list (items prefixed with '-')", _CP_LIST_HINT)
+        suspicious = set(cp.keys()) & _CUSTOM_PROVIDER_LIKE_FIELDS
+        if suspicious:
+            _issue(issues, "warning",
+                   f"Root-level keys {sorted(suspicious)} look like custom_providers entry fields",
+                   "These should be indented under a '- name: ...' list entry, not at root level")
+    elif isinstance(cp, list):
+        _validate_entry_list(cp, "custom_providers", issues, _CP_REQUIRED_FIELDS, non_dict=(
+            "warning", "custom_providers[{i}] is not a dict (got {type})",
+            "Each entry should have at minimum: name, base_url"))
+    else:
+        # get_compatible_custom_providers() returns [] for any non-list: the legacy entries vanish
+        # ("0 endpoints") with nothing naming the cause.
+        _issue(issues, "error",
+               f"custom_providers is a {type(cp).__name__} — it must be a YAML list (items prefixed with '-'); "
+               "legacy custom_providers entries are ignored until it is", _CP_LIST_HINT)
+
+
+def _validate_fallback_model(fb: Any, issues: list[ConfigIssue]) -> None:
+    """fallback_model: single dict OR list of dicts (chain)."""
+    if isinstance(fb, list):
+        _validate_entry_list(fb, "fallback_model", issues, _FB_REQUIRED_FIELDS, non_dict=(
+            "error", "fallback_model[{i}] should be a dict, got {type}", "Each entry needs provider + model"))
+    elif not isinstance(fb, dict):
+        _issue(issues, "error",
+               f"fallback_model should be a dict with 'provider' and 'model', got {type(fb).__name__}",
+               "Change to:\n  fallback_model:\n    provider: openrouter\n    model: anthropic/claude-sonnet-4")
+    elif fb:
+        _require_fields(issues, fb, "fallback_model", _FB_SINGLE_REQUIRED_FIELDS,
+                        suffix=" — fallback will be disabled")
+
+
+def validate_provider_sections(config: dict[str, Any], issues: list[ConfigIssue]) -> None:
+    """Check provider entries after resolving named fallback defaults, without mutating config."""
+    cp = config.get("custom_providers")
+    if cp is not None:
+        _validate_custom_providers(cp, issues)
+    custom_models = _custom_provider_model_map(config)
+    for key in ("fallback_model", "fallback_providers"):
+        fallback = config.get(key)
+        if fallback is None:
+            continue
+        entries = fallback if isinstance(fallback, list) else [fallback]
+        resolved = [
+            {**entry, "model": _resolve_fallback_model(
+                str(entry.get("provider") or "").strip(), entry.get("model"), custom_models
+            )}
+            if isinstance(entry, dict) else entry
+            for entry in entries
+        ]
+        _validate_fallback_model(resolved if isinstance(fallback, list) else resolved[0], issues)

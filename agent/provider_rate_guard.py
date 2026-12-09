@@ -132,7 +132,7 @@ def record_provider_rate_limit(provider: str, state) -> None:
             "Provider %s rate limit recorded: resets in %.0fs (at %.0f) — %s",
             provider, reset_seconds, reset_at, skip.reason,
         )
-    except Exception as exc:
+    except OSError as exc:
         logger.debug("Failed to write provider rate limit state for %s: %s", provider, exc)
 
 

@@ -6,6 +6,8 @@ import hashlib
 import logging
 from typing import Any
 
+from hermes_cli.config_providers import get_compatible_custom_providers
+
 logger = logging.getLogger(__name__)
 
 # Fingerprints (sha256 of the dropped-entry descriptions) of configs already warned
@@ -127,15 +129,7 @@ def _custom_provider_name(provider: str) -> str:
 def _custom_provider_model_map(config: dict[str, Any]) -> dict[str, str]:
     """Return custom provider default models keyed by name/provider key."""
 
-    try:
-        from hermes_cli.config import get_compatible_custom_providers
-
-        custom_providers = get_compatible_custom_providers(config)
-    except Exception:
-        custom_providers = config.get("custom_providers")
-
-    if not isinstance(custom_providers, list):
-        return {}
+    custom_providers = get_compatible_custom_providers(config)
 
     models: dict[str, str] = {}
     for entry in custom_providers:
