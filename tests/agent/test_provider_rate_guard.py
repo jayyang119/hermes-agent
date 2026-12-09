@@ -70,6 +70,16 @@ def _make_healthy_state() -> RateLimitState:
 
 
 class TestRecordAndRead:
+    @pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
+    def test_read_utf8_state_with_optional_bom(self, tmp_path, monkeypatch, bom):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr("agent.provider_rate_guard.time.time", lambda: 1000.0)
+        path = tmp_path / "rate_limits" / "test-provider.json"
+        path.parent.mkdir()
+        path.write_bytes(bom + b'{"reset_at": 1060.0}')
+
+        assert provider_rate_limit_remaining("test-provider") == 60.0
+
     def test_record_exhaustion_and_read_remaining(self, tmp_path, monkeypatch):
         """Record exhaustion, verify remaining > 0."""
         monkeypatch.setenv("HOME", str(tmp_path))

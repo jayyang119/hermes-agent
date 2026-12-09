@@ -118,7 +118,7 @@ def record_provider_rate_limit(provider: str, state) -> None:
         # Atomic write: write to temp file + rename
         fd, tmp_path = tempfile.mkstemp(dir=state_dir, suffix=".tmp")
         try:
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
             atomic_replace(tmp_path, path)
         except Exception:
@@ -145,7 +145,7 @@ def provider_rate_limit_remaining(provider: str) -> Optional[float]:
     """
     path = _state_path(provider)
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
         reset_at = data.get("reset_at", 0)
         remaining = reset_at - time.time()
